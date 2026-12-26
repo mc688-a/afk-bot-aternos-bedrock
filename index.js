@@ -20,6 +20,14 @@ const express = require('express');
 const { createClient, ping } = require('bedrock-protocol');
 const Options = require('bedrock-protocol/src/options');
 
+// Non-blocking startup UDP diagnostics; logged so NetherNet failures can be
+// triaged from the logs (blocked UDP vs remote-side rejection).
+try {
+  require('./diag-udp').run().catch(e => console.log('[Diag] failed', e.message));
+} catch (e) {
+  console.log('[Diag] failed', e.message);
+}
+
 // ---------------------------------------------------------------------------
 // Settings + optional environment overrides (useful on Render)
 // ---------------------------------------------------------------------------
@@ -125,7 +133,22 @@ function nethernetOptions () {
   const signalling = config.server.signalling || 'http';
   const isLocal = host === 'localhost' || host === '127.0.0.1' || /^\d{1,3}(\.\d{1,3}){3}$/.test(host);
   const url = config.server.signallingUrl || `${isLocal ? 'http' : 'https'}://${host}:${port}`;
-  return { signalling, url };
+  const options = { signalling, url };
+
+  // Optional TURN relay for hosts that block outbound UDP (e.g. Render free
+  // web services): WebRTC candidates are gathered over TURN/TCP or TURN/TLS.
+  const turnUrl = (process.env.BOT_TURN_URL || config.server.turnUrl || '').trim();
+  if (turnUrl) {
+    const username = process.env.BOT_TURN_USERNAME || config.server.turnUsername || '';
+    const credential = process.env.BOT_TURN_PASSWORD || config.server.turnPassword || '';
+    options.credentials = [{ urls: turnUrl, username, credential }];
+    const policy = (process.env.BOT_ICE_POLICY || config.server.iceTransportPolicy || 'relay').trim();
+    if (policy) options.iceTransportPolicy = policy;
+    if (envBool('BOT_FORCE_TURN') || config.server.forceTurn) options.forceTurn = true;
+    const tlsServername = process.env.BOT_TURN_TLS_SERVERNAME || config.server.turnTlsServername;
+    if (tlsServername) options.turnTlsOptions = { servername: tlsServername };
+  }
+  return options;
 }
 
 function versionForProtocol (protocol) {
