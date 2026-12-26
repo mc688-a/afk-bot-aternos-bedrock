@@ -25,13 +25,19 @@ async function exchangeOffer (client, signal) {
   while (rtc.iceGatheringState !== 'complete') await once(rtc, 'icegatheringstatechange', { signal })
   if (!client.identity) throw new Error('Nethernet HTTP offer requires a player identity')
   // Sign the complete local description after ICE gathering, with no trickle candidates.
-  const body = attachIdentity(rtc.localDescription.sdp, client.identity)
+  let localSdp = rtc.localDescription.sdp
+  if (process.env.BOT_STRIP_CANDIDATES) {
+    localSdp = localSdp.split(/\r?\n/).filter(line => !/^a=candidate:/i.test(line)).join('\r\n')
+  }
+  const body = attachIdentity(localSdp, client.identity)
+  try { require('fs').appendFileSync('/tmp/opencode/sdp.log', '=== OFFER ===\n' + body + '\n'); } catch {}
   const { url, serverKey, onServerKey } = client.http
   const response = await fetch(new URL(`/v1/join/${client.networkId}`, url), {
     method: 'POST', headers: { 'content-type': 'application/sdp' }, body, signal, redirect: 'error'
   })
   if (!response.ok) throw new Error(`Nethernet HTTP signalling returned ${response.status}`)
   const answer = await response.text()
+  try { require('fs').appendFileSync('/tmp/opencode/sdp.log', '=== ANSWER ===\n' + answer + '\n'); } catch {}
   if (!answer.startsWith('v=')) throw new Error(`Nethernet HTTP rejected the offer: ${answer}`)
   const verified = verifyServerIdentity(answer)
   let trusted = serverKey ? serverKey === verified.fingerprint : url.protocol === 'https:'

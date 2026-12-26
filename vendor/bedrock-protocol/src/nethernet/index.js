@@ -18,6 +18,16 @@ class NethernetClient {
       options.host || '255.255.255.255',
       {
         webrtcBackend: options.webrtcBackend,
+        ...(options.credentials && { credentials: options.credentials }),
+        ...(options.iceServers && { iceServers: options.iceServers }),
+        ...(options.iceTransportPolicy && { iceTransportPolicy: options.iceTransportPolicy }),
+        ...(options.forceTurn !== undefined && { forceTurn: options.forceTurn }),
+        ...(options.iceUseIpv4 !== undefined && { iceUseIpv4: options.iceUseIpv4 }),
+        ...(options.iceUseIpv6 !== undefined && { iceUseIpv6: options.iceUseIpv6 }),
+        ...(options.turnTransport && { turnTransport: options.turnTransport }),
+        ...(options.turnTlsOptions && { turnTlsOptions: options.turnTlsOptions }),
+        ...(options.icePortRange && { icePortRange: options.icePortRange }),
+        ...(options.iceInterfaceAddresses && { iceInterfaceAddresses: options.iceInterfaceAddresses }),
         ...(options.signalling === 'http' && {
           http: { url: signallingUrl({ ...options, nethernet: options }), serverKey: options.serverKey, onServerKey: options.onServerKey },
           responseTimeoutMs: options.signallingConnectTimeout

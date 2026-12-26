@@ -17,6 +17,7 @@ const express = require('express');
 // signalling support, which Minecraft Bedrock 26.60+ servers (including
 // Aternos) require instead of RakNet. NetherNet runs over WebRTC with pure JS
 // (werift), so no native build toolchain is needed on Render.
+require('./diag-packets');
 const { createClient, ping } = require('bedrock-protocol');
 const Options = require('bedrock-protocol/src/options');
 

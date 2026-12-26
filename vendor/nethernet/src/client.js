@@ -54,6 +54,15 @@ class Client extends EventEmitter {
     this.addresses = new Map()
 
     this.credentials = normalizeIceServers(options.credentials ?? options.iceServers)
+    this.iceConfig = {}
+    if (options.iceTransportPolicy) this.iceConfig.iceTransportPolicy = options.iceTransportPolicy
+    if (options.forceTurn !== undefined) this.iceConfig.forceTurn = options.forceTurn
+    if (options.iceUseIpv4 !== undefined) this.iceConfig.iceUseIpv4 = options.iceUseIpv4
+    if (options.iceUseIpv6 !== undefined) this.iceConfig.iceUseIpv6 = options.iceUseIpv6
+    if (options.turnTransport) this.iceConfig.turnTransport = options.turnTransport
+    if (options.turnTlsOptions) this.iceConfig.turnTlsOptions = options.turnTlsOptions
+    if (options.icePortRange) this.iceConfig.icePortRange = options.icePortRange
+    if (options.iceInterfaceAddresses) this.iceConfig.iceInterfaceAddresses = options.iceInterfaceAddresses
     this.responseTimeoutMs = options.responseTimeoutMs ?? DEFAULT_RESPONSE_TIMEOUT_MS
     this.inactivityTimeoutMs = options.inactivityTimeoutMs ?? DEFAULT_INACTIVITY_TIMEOUT_MS
     // Optional NetherNet identity assertion: { privateKey, token, domain }. When set, an a=identity attribute is
@@ -228,7 +237,7 @@ class Client extends EventEmitter {
         iceServers = await this.webrtc.resolveIceServers(iceServers, { signal: controller.signal })
       }
       if (controller.signal.aborted || this._closed) return
-      this.rtcConnection = new this.webrtc.RTCPeerConnection({ iceServers })
+      this.rtcConnection = new this.webrtc.RTCPeerConnection({ iceServers, ...this.iceConfig })
     } catch (err) {
       if (controller.signal.aborted || this._closed) return
       debug('Failed to create RTCPeerConnection:', err)
