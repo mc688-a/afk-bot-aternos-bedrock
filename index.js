@@ -1,0 +1,626 @@
+'use strict';
+
+/**
+ * Aternos Bedrock Edition 24/7 AFK Bot
+ * ------------------------------------
+ * Joins a Minecraft Bedrock server (e.g. Aternos) and stays online so the
+ * server does not shut down for "no players online".
+ * Includes a Render-ready HTTP dashboard with self-ping keep-alive.
+ */
+
+const fs = require('fs');
+const path = require('path');
+const https = require('https');
+const express = require('express');
+
+// Use bedrock-protocol internals directly so the native raknet dependency is
+// never loaded (pure JS jsp-raknet is used instead). This lets it run on
+// hosts without a C++ toolchain such as Render.
+const bpDir = path.dirname(require.resolve('bedrock-protocol'));
+const { Client } = require(path.join(bpDir, 'src', 'client'));
+const bedrockRak = require(path.join(bpDir, 'src', 'rak'));
+const Options = require(path.join(bpDir, 'src', 'options'));
+const advertisement = require(path.join(bpDir, 'src', 'server', 'advertisement'));
+
+// ---------------------------------------------------------------------------
+// Settings + optional environment overrides (useful on Render)
+// ---------------------------------------------------------------------------
+const config = JSON.parse(fs.readFileSync(path.join(__dirname, 'settings.json'), 'utf8'));
+
+function envBool (name) {
+  const v = String(process.env[name] || '').trim().toLowerCase();
+  return v === '1' || v === 'true' || v === 'yes' || v === 'on';
+}
+
+if (process.env.SERVER_HOST) config.server.ip = process.env.SERVER_HOST;
+if (process.env.SERVER_PORT) config.server.port = Number(process.env.SERVER_PORT);
+if (process.env.SERVER_VERSION) config.server.version = process.env.SERVER_VERSION;
+if (process.env.BOT_USERNAME) config['bot-account'].username = process.env.BOT_USERNAME;
+if (process.env.BOT_OFFLINE !== undefined) config['bot-account'].offline = envBool('BOT_OFFLINE');
+if (process.env.BOT_AUTH_PASSWORD !== undefined) {
+  config.utils['auto-auth'].password = process.env.BOT_AUTH_PASSWORD;
+  if (process.env.BOT_AUTH_PASSWORD) config.utils['auto-auth'].enabled = true;
+}
+
+const PORT = Number(process.env.PORT) || 5000;
+
+// ---------------------------------------------------------------------------
+// Runtime state
+// ---------------------------------------------------------------------------
+const state = {
+  status: 'starting', // starting | connecting | connected | reconnecting | stopped
+  connected: false,
+  name: config.name || 'AFK Bot',
+  username: config['bot-account'].username,
+  host: config.server.ip,
+  port: Number(config.server.port) || 19132,
+  version: null,
+  serverVersion: null,
+  serverMotd: null,
+  playersOnline: null,
+  playersMax: null,
+  startedAt: Date.now(),
+  connectedAt: null,
+  reconnectAttempts: 0,
+  lastDisconnect: null,
+  lastError: null,
+  logs: []
+};
+
+function log (...args) {
+  const line = `${new Date().toISOString()} ${args.map(a => (typeof a === 'string' ? a : JSON.stringify(a))).join(' ')}`;
+  console.log(line);
+  state.logs.push(line);
+  if (state.logs.length > 150) state.logs.splice(0, state.logs.length - 150);
+}
+
+// ---------------------------------------------------------------------------
+// Discord webhook (optional)
+// ---------------------------------------------------------------------------
+function sendWebhook (eventName, title, description) {
+  const d = config.discord || {};
+  if (!d.enabled || !d.webhookUrl || !/^https:\/\//.test(d.webhookUrl)) return;
+  if (d.events && d.events[eventName] === false) return;
+  let body;
+  try {
+    body = JSON.stringify({
+      username: config.name || 'AFK Bot',
+      embeds: [{
+        title,
+        description: String(description || '').slice(0, 1900),
+        color: eventName === 'connect' ? 0x2ecc71 : 0xe74c3c,
+        timestamp: new Date().toISOString()
+      }]
+    });
+  } catch (_) { return; }
+  try {
+    const req = https.request(d.webhookUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) }
+    }, res => { res.resume(); });
+    req.on('error', () => {});
+    req.end(body);
+  } catch (_) {}
+}
+
+// ---------------------------------------------------------------------------
+// Version helpers
+// ---------------------------------------------------------------------------
+function latestSupportedVersion () {
+  let best = null;
+  let bestProto = -1;
+  for (const [ver, proto] of Object.entries(Options.Versions)) {
+    if (typeof proto === 'number' && proto > bestProto) {
+      bestProto = proto;
+      best = ver;
+    }
+  }
+  return best;
+}
+
+async function pingServer (host, port) {
+  const { RakClient } = bedrockRak('jsp-raknet');
+  const con = new RakClient({ host, port });
+  try {
+    const raw = await con.ping(5000);
+    return advertisement.fromServerName(raw);
+  } finally {
+    try { con.close(); } catch (_) {}
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Bot connection
+// ---------------------------------------------------------------------------
+let client = null;
+let reconnectTimer = null;
+let antiAfkTimer = null;
+let chatTimer = null;
+let shuttingDown = false;
+
+let tickCounter = 0n;
+let currentPos = null;
+let currentYaw = 0;
+let registerAttempted = false;
+
+function clearBotTimers () {
+  if (antiAfkTimer) { clearInterval(antiAfkTimer); antiAfkTimer = null; }
+  if (chatTimer) { clearInterval(chatTimer); clearTimeout(chatTimer); chatTimer = null; }
+}
+
+function sendChat (c, message) {
+  if (!c || !state.connected) return false;
+  try {
+    c.queue('text', {
+      needs_translation: false,
+      category: 'authored',
+      type: 'chat',
+      source_name: config['bot-account'].username,
+      message,
+      xuid: '',
+      platform_chat_id: '',
+      has_filtered_message: false
+    });
+    return true;
+  } catch (e) {
+    log(`[Chat] Could not send message: ${e.message || e}`);
+    return false;
+  }
+}
+
+function sendAuthInput (c) {
+  if (!currentPos || !c.entityId) return;
+  tickCounter += 20n;
+  currentYaw = (currentYaw + 7) % 360;
+  c.queue('player_auth_input', {
+    pitch: 0,
+    yaw: currentYaw,
+    position: currentPos,
+    move_vector: { x: 0, z: 0 },
+    head_yaw: currentYaw,
+    input_data: [],
+    input_mode: 'mouse',
+    play_mode: 'normal',
+    interaction_model: 'crosshair',
+    interact_rotation: { x: 0, z: 0 },
+    tick: tickCounter,
+    delta: { x: 0, y: 0, z: 0 },
+    transaction: undefined,
+    item_stack_request: undefined,
+    block_action: undefined,
+    vehicle_rotation: undefined,
+    predicted_vehicle: undefined,
+    analogue_move_vector: { x: 0, z: 0 },
+    camera_orientation: { x: 0, y: 0, z: 0 },
+    raw_move_vector: { x: 0, z: 0 }
+  });
+}
+
+function startAntiAfk (c) {
+  if (antiAfkTimer) { clearInterval(antiAfkTimer); antiAfkTimer = null; }
+  const aa = config.utils['anti-afk'] || {};
+  if (aa.enabled === false) return;
+  const interval = Math.max(3000, Number(aa.interval) || 10000);
+  antiAfkTimer = setInterval(() => {
+    if (client !== c || !state.connected) return;
+    try {
+      c.queue('animate', {
+        action_id: 'swing_arm',
+        runtime_entity_id: c.entityId,
+        data: 0,
+        has_swing_source: false,
+        hand: 'main_hand'
+      });
+      sendAuthInput(c);
+    } catch (e) {
+      log(`[AntiAFK] ${e.message || e}`);
+    }
+  }, interval);
+  log(`[AntiAFK] Enabled (every ${Math.round(interval / 1000)}s)`);
+}
+
+function startChatLoop (c) {
+  if (chatTimer) { clearInterval(chatTimer); clearTimeout(chatTimer); chatTimer = null; }
+  const cm = config.utils['chat-messages'] || {};
+  if (!cm.enabled || !Array.isArray(cm.messages) || !cm.messages.length) return;
+  const delay = Math.max(15000, Number(cm['repeat-delay']) || 60000);
+  let idx = 0;
+  const send = () => {
+    if (client !== c || !state.connected) return;
+    const msg = cm.messages[idx % cm.messages.length];
+    idx++;
+    if (sendChat(c, msg)) log(`[Chat] Sent: ${msg}`);
+  };
+  if (cm.repeat) {
+    chatTimer = setInterval(send, delay);
+  } else {
+    chatTimer = setTimeout(send, delay);
+  }
+  log(`[Chat] Auto messages enabled (every ${Math.round(delay / 1000)}s)`);
+}
+
+function onSpawn (c) {
+  if (c !== client) return;
+  state.connected = true;
+  state.status = 'connected';
+  state.connectedAt = Date.now();
+  state.reconnectAttempts = 0;
+  state.lastDisconnect = null;
+  registerAttempted = false;
+  log(`[Bot] [+] Spawned on ${config.server.ip}:${config.server.port} (${config['bot-account'].username})`);
+  sendWebhook('connect', 'Bot Connected', `${config['bot-account'].username} joined ${config.server.ip}:${config.server.port}`);
+
+  startAntiAfk(c);
+  startChatLoop(c);
+
+  const auth = config.utils['auto-auth'] || {};
+  if (auth.enabled && auth.password) {
+    setTimeout(() => {
+      if (client !== c || !state.connected) return;
+      if (sendChat(c, `/login ${auth.password}`)) log('[Auth] Sent /login command');
+    }, 1500);
+  }
+}
+
+// Copy of bedrock-protocol's createClient connect() logic (jsp-raknet compatible).
+function connectClient (c) {
+  c.connect();
+
+  c.on('network_stack_latency', (packet) => {
+    if (packet.needs_response) {
+      c.queue('network_stack_latency', { timestamp: packet.timestamp, needs_response: false });
+    }
+  });
+
+  c.once('resource_packs_info', () => {
+    c.write('resource_pack_client_response', {
+      response_status: 'completed',
+      response_status_name: 'resourcepackstackfinished',
+      resourcepackids: []
+    });
+
+    c.once('resource_pack_stack', () => {
+      c.write('resource_pack_client_response', {
+        response_status: 'completed',
+        response_status_name: 'resourcepackstackfinished',
+        resourcepackids: []
+      });
+    });
+
+    c.queue('client_cache_status', { enabled: false });
+
+    if (c.versionLessThanOrEqualTo('1.20.80')) {
+      c.queue('tick_sync', { request_time: BigInt(Date.now()), response_time: 0n });
+    }
+
+    setTimeout(() => {
+      try {
+        if (client === c) c.queue('request_chunk_radius', { chunk_radius: 8 });
+      } catch (_) {}
+    }, 500);
+  });
+
+  if (c.versionLessThanOrEqualTo('1.20.80')) {
+    const keepAliveInterval = 10;
+    const keepAliveIntervalBig = BigInt(keepAliveInterval);
+    let keepalive;
+    c.tick = 0n;
+    c.once('spawn', () => {
+      keepalive = setInterval(() => {
+        try {
+          c.queue('tick_sync', { request_time: c.tick, response_time: 0n });
+        } catch (_) {}
+        c.tick += keepAliveIntervalBig;
+      }, 50 * keepAliveInterval);
+    });
+    c.once('close', () => clearInterval(keepalive));
+    c.on('tick_sync', packet => {
+      const rt = packet.response_time;
+      c.tick = typeof rt === 'bigint' ? rt : BigInt(rt || 0);
+    });
+  }
+}
+
+async function startBot () {
+  clearBotTimers();
+  if (client) {
+    const old = client;
+    client = null;
+    try { old.removeAllListeners(); old.close(); } catch (_) {}
+  }
+
+  const host = config.server.ip;
+  const port = Number(config.server.port) || 19132;
+  const username = config['bot-account'].username;
+  const offline = !!config['bot-account'].offline;
+  const configuredVersion = config.server.version;
+
+  state.status = state.reconnectAttempts ? 'reconnecting' : 'connecting';
+  state.username = username;
+  state.host = host;
+  state.port = port;
+  currentPos = null;
+  tickCounter = 0n;
+
+  let serverVersion = null;
+  if (!configuredVersion || configuredVersion === 'auto') {
+    try {
+      const ad = await pingServer(host, port);
+      serverVersion = ad.version;
+      state.serverMotd = ad.motd;
+      state.serverVersion = ad.version;
+      state.playersOnline = ad.playersOnline;
+      state.playersMax = ad.playersMax;
+      log(`[Ping] ${ad.motd} | ${ad.playersOnline}/${ad.playersMax} players | server ${ad.version}`);
+    } catch (e) {
+      log(`[Ping] No response from ${host}:${port} (${e.message || e}). Server may be offline/sleeping.`);
+    }
+  }
+
+  let version = configuredVersion && configuredVersion !== 'auto' ? String(configuredVersion) : null;
+  if (!version) {
+    const adVersion = serverVersion && serverVersion.split('.').slice(0, 3).join('.');
+    if (adVersion && Options.Versions[adVersion]) {
+      version = adVersion;
+    } else {
+      version = latestSupportedVersion();
+      if (serverVersion) log(`[Version] ${serverVersion} not in known list; connecting as ${version}`);
+    }
+  }
+  if (!Options.Versions[version]) {
+    throw new Error(`Unsupported server version "${version}". Supported: ${Object.keys(Options.Versions).slice(-10).join(', ')}`);
+  }
+  state.version = version;
+  log(`[Bot] Connecting to ${host}:${port} as ${username} (${offline ? 'offline' : 'xbox'} mode, version ${version})`);
+
+  const opts = {
+    host,
+    port,
+    username,
+    offline,
+    version,
+    connectTimeout: 15000,
+    raknetBackend: 'jsp-raknet',
+    useRaknetWorkers: false,
+    delayedInit: true,
+    conLog: (msg) => log(`[Net] ${msg}`)
+  };
+  if (!offline) {
+    opts.profilesFolder = path.join(__dirname, 'auth-cache');
+    opts.onMsaCode = (data) => {
+      log(`[Auth] Microsoft login needed: open ${data.verificationUri} and enter code ${data.userCode}`);
+    };
+  }
+
+  const c = new Client(opts);
+  client = c;
+
+  c.on('connect_allowed', () => {
+    if (client === c) connectClient(c);
+  });
+
+  c.on('start_game', (p) => {
+    if (p && p.player_position) {
+      currentPos = { x: p.player_position.x, y: p.player_position.y, z: p.player_position.z };
+    }
+    if (p && p.rotation) {
+      currentYaw = (p.rotation.z !== undefined ? p.rotation.z : p.rotation.x) || 0;
+    }
+    tickCounter = 0n;
+  });
+
+  c.on('spawn', () => onSpawn(c));
+
+  c.on('text', (packet) => {
+    if (!packet) return;
+    const msg = packet.message !== undefined ? String(packet.message) : '';
+    const src = packet.source_name ? `${packet.source_name}: ` : '';
+    if (config.utils['chat-log'] !== false) log(`[Chat] ${src}${msg}`);
+
+    const auth = config.utils['auto-auth'] || {};
+    if (auth.enabled && auth.password && !registerAttempted) {
+      const lower = msg.toLowerCase();
+      if (lower.includes('register') || lower.includes('not registered')) {
+        registerAttempted = true;
+        if (sendChat(c, `/register ${auth.password} ${auth.password}`)) log('[Auth] Sent /register command');
+      }
+    }
+  });
+
+  c.on('kick', (packet) => {
+    const msg = packet && packet.message ? packet.message : 'kicked';
+    log(`[Bot] Kicked by server: ${msg}`);
+    state.lastDisconnect = { at: Date.now(), reason: `Kicked: ${msg}` };
+  });
+
+  c.on('error', (err) => {
+    if (client !== c) return;
+    const msg = err && err.message ? err.message : String(err);
+    state.lastError = msg;
+    log(`[Error] ${msg}`);
+    try { c.close(); } catch (_) {}
+  });
+
+  c.on('close', () => {
+    if (client !== c || c._closedHandled) return;
+    c._closedHandled = true;
+    clearBotTimers();
+    state.connected = false;
+    state.connectedAt = null;
+    if (!state.lastDisconnect) state.lastDisconnect = { at: Date.now(), reason: 'connection closed' };
+    log(`[Bot] Disconnected: ${state.lastDisconnect.reason}`);
+    sendWebhook('disconnect', 'Bot Disconnected', state.lastDisconnect.reason);
+    scheduleReconnect();
+  });
+
+  // Kick off ping/serializer/connection setup (delayedInit was true above).
+  c.init();
+}
+
+function scheduleReconnect () {
+  if (shuttingDown) return;
+  if (config.utils['auto-reconnect'] === false) {
+    state.status = 'stopped';
+    log('[Bot] Auto-reconnect is disabled.');
+    return;
+  }
+  if (reconnectTimer) return;
+  state.reconnectAttempts++;
+  const base = Number(config.utils['auto-reconnect-delay']) || 5000;
+  const max = Number(config.utils['max-reconnect-delay']) || 30000;
+  const delay = Math.min(max, base + (state.reconnectAttempts - 1) * 2000);
+  state.status = 'reconnecting';
+  log(`[Bot] Reconnecting in ${Math.round(delay / 1000)}s (attempt #${state.reconnectAttempts})...`);
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    startBot().catch((err) => {
+      const msg = err && err.message ? err.message : String(err);
+      state.lastError = msg;
+      log(`[Bot] Connection setup failed: ${msg}`);
+      scheduleReconnect();
+    });
+  }, delay);
+}
+
+// ---------------------------------------------------------------------------
+// Express dashboard (keeps Render free web service alive)
+// ---------------------------------------------------------------------------
+const app = express();
+
+function fmtDuration (ms) {
+  if (!ms || ms < 0) return '-';
+  const s = Math.floor(ms / 1000);
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const sec = s % 60;
+  return `${h}h ${m}m ${sec}s`;
+}
+
+function escapeHtml (str) {
+  return String(str).replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+}
+
+app.get('/health', (req, res) => res.json({ ok: true, status: state.status, connected: state.connected }));
+
+app.get('/status', (req, res) => {
+  res.json({
+    status: state.status,
+    connected: state.connected,
+    username: state.username,
+    server: `${state.host}:${state.port}`,
+    serverVersion: state.serverVersion,
+    clientVersion: state.version,
+    uptimeMs: Date.now() - state.startedAt,
+    connectedForMs: state.connectedAt ? Date.now() - state.connectedAt : 0,
+    reconnectAttempts: state.reconnectAttempts,
+    lastDisconnect: state.lastDisconnect,
+    lastError: state.lastError,
+    logs: state.logs.slice(-60)
+  });
+});
+
+app.get('/', (req, res) => {
+  const connected = state.connected;
+  const badgeColor = connected ? '#2ecc71' : (state.status === 'reconnecting' ? '#f39c12' : '#e74c3c');
+  const logsHtml = state.logs.slice(-50).map(l => escapeHtml(l)).join('\n');
+  res.send(`<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="refresh" content="5">
+<title>${escapeHtml(config.name || 'AFK Bot')} - Status</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; background: #0f172a; color: #e2e8f0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
+  .wrap { max-width: 900px; margin: 0 auto; padding: 24px 16px 48px; }
+  h1 { font-size: 22px; margin: 0 0 16px; display: flex; align-items: center; gap: 10px; }
+  .dot { width: 12px; height: 12px; border-radius: 50%; background: ${badgeColor}; box-shadow: 0 0 10px ${badgeColor}; display: inline-block; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; }
+  .card { background: #1e293b; border: 1px solid #334155; border-radius: 10px; padding: 14px 16px; }
+  .label { font-size: 12px; color: #94a3b8; text-transform: uppercase; letter-spacing: .05em; }
+  .value { font-size: 17px; margin-top: 6px; word-break: break-word; }
+  .status { color: ${badgeColor}; font-weight: 700; text-transform: capitalize; }
+  pre { background: #020617; border: 1px solid #334155; border-radius: 10px; padding: 12px; overflow-x: auto; font-size: 12px; line-height: 1.5; max-height: 420px; overflow-y: auto; }
+  h2 { font-size: 15px; margin: 24px 0 8px; color: #cbd5e1; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1><span class="dot"></span>${escapeHtml(config.name || 'AFK Bot')} <span class="status">- ${escapeHtml(state.status)}</span></h1>
+  <div class="grid">
+    <div class="card"><div class="label">Status</div><div class="value status">${escapeHtml(state.status)}${connected ? ' (in-game)' : ''}</div></div>
+    <div class="card"><div class="label">Server</div><div class="value">${escapeHtml(state.host)}:${escapeHtml(state.port)}</div></div>
+    <div class="card"><div class="label">Bot Username</div><div class="value">${escapeHtml(state.username || '-')}</div></div>
+    <div class="card"><div class="label">Server Version</div><div class="value">${escapeHtml(state.serverVersion || '-')} <span style="color:#94a3b8">(client ${escapeHtml(state.version || '-')})</span></div></div>
+    <div class="card"><div class="label">Connected For</div><div class="value">${connected ? fmtDuration(Date.now() - state.connectedAt) : '-'}</div></div>
+    <div class="card"><div class="label">Process Uptime</div><div class="value">${fmtDuration(Date.now() - state.startedAt)}</div></div>
+    <div class="card"><div class="label">Reconnect Attempts</div><div class="value">${state.reconnectAttempts}</div></div>
+    <div class="card"><div class="label">Last Disconnect</div><div class="value">${state.lastDisconnect ? escapeHtml(state.lastDisconnect.reason) : '-'}</div></div>
+    <div class="card"><div class="label">Last Error</div><div class="value">${state.lastError ? escapeHtml(state.lastError) : '-'}</div></div>
+  </div>
+  <h2>Live Logs (auto-refresh 5s)</h2>
+  <pre>${logsHtml || 'No logs yet.'}</pre>
+</div>
+</body>
+</html>`);
+});
+
+const webServer = app.listen(PORT, '0.0.0.0', () => {
+  log(`[Web] Dashboard listening on port ${PORT}`);
+});
+
+// Render free web services sleep after inactivity; ping ourselves to stay awake.
+if (process.env.RENDER_EXTERNAL_URL) {
+  const selfUrl = process.env.RENDER_EXTERNAL_URL.replace(/\/+$/, '') + '/health';
+  const pingEvery = 5 * 60 * 1000;
+  const keepAlive = setInterval(() => {
+    fetch(selfUrl).then(r => r.text()).catch(() => {});
+  }, pingEvery);
+  if (keepAlive.unref) keepAlive.unref();
+  log(`[KeepAlive] Self-ping enabled: ${selfUrl} every ${Math.round(pingEvery / 60000)} min`);
+}
+
+// ---------------------------------------------------------------------------
+// Startup / shutdown
+// ---------------------------------------------------------------------------
+function validateConfig () {
+  const problems = [];
+  if (!config.server.ip || /YOUR[-_]?SERVER/i.test(config.server.ip)) problems.push('server.ip (or SERVER_HOST env)');
+  if (!config['bot-account'].username || /^YOUR[-_]?BOT/i.test(config['bot-account'].username)) problems.push('bot-account.username (or BOT_USERNAME env)');
+  if (problems.length) {
+    console.error(`[Config] Missing/placeholder values: ${problems.join(', ')}`);
+    console.error('[Config] Edit settings.json (or set environment variables) and restart.');
+    process.exit(1);
+  }
+}
+
+function shutdown (signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  log(`[Bot] Received ${signal}, shutting down...`);
+  clearBotTimers();
+  if (reconnectTimer) clearTimeout(reconnectTimer);
+  // Exit right away; closing jsp-raknet mid-handshake can throw an async error.
+  setTimeout(() => process.exit(0), 100);
+}
+
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+
+// Keep the bot alive if jsp-raknet throws a stray UDP/socket error.
+process.on('uncaughtException', (err) => {
+  const msg = err && err.message ? err.message : String(err);
+  state.lastError = msg;
+  log(`[Fatal] Uncaught: ${msg}`);
+  if (shuttingDown) process.exit(0);
+});
+
+validateConfig();
+log(`[Bot] ${config.name || 'AFK Bot'} starting (server ${config.server.ip}:${config.server.port}, user ${config['bot-account'].username})`);
+startBot().catch((err) => {
+  const msg = err && err.message ? err.message : String(err);
+  state.lastError = msg;
+  log(`[Bot] Initial connection failed: ${msg}`);
+  scheduleReconnect();
+});

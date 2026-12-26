@@ -1,0 +1,43 @@
+{
+  "name": "AFK Bot",
+  "bot-account": {
+    "username": "AFKBot24x7",
+    "offline": true
+  },
+  "server": {
+    "ip": "mylife8899.aternos.me",
+    "port": 19132,
+    "version": "auto"
+  },
+  "utils": {
+    "auto-reconnect": true,
+    "auto-reconnect-delay": 5000,
+    "max-reconnect-delay": 30000,
+    "anti-afk": {
+      "enabled": true,
+      "interval": 10000
+    },
+    "auto-auth": {
+      "enabled": false,
+      "password": ""
+    },
+    "chat-messages": {
+      "enabled": false,
+      "repeat": true,
+      "repeat-delay": 60000,
+      "messages": [
+        "I'm a regular player",
+        "AFK farming XP"
+      ]
+    },
+    "chat-log": true
+  },
+  "discord": {
+    "enabled": false,
+    "webhookUrl": "",
+    "events": {
+      "connect": true,
+      "disconnect": true
+    }
+  }
+}
