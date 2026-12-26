@@ -30,6 +30,7 @@ async function exchangeOffer (client, signal) {
     localSdp = localSdp.split(/\r?\n/).filter(line => !/^a=candidate:/i.test(line)).join('\r\n')
   }
   const body = attachIdentity(localSdp, client.identity)
+  if (process.env.CI) console.log('[SDP] OFFER\n' + body)
   try { require('fs').appendFileSync('/tmp/opencode/sdp.log', '=== OFFER ===\n' + body + '\n'); } catch {}
   const { url, serverKey, onServerKey } = client.http
   const response = await fetch(new URL(`/v1/join/${client.networkId}`, url), {
@@ -39,6 +40,7 @@ async function exchangeOffer (client, signal) {
   const answer = await response.text()
   try { require('fs').appendFileSync('/tmp/opencode/sdp.log', '=== ANSWER ===\n' + answer + '\n'); } catch {}
   if (!answer.startsWith('v=')) throw new Error(`Nethernet HTTP rejected the offer: ${answer}`)
+  if (process.env.CI) console.log('[SDP] ANSWER\n' + answer)
   const verified = verifyServerIdentity(answer)
   let trusted = serverKey ? serverKey === verified.fingerprint : url.protocol === 'https:'
   if (!trusted && !serverKey && onServerKey) trusted = await onServerKey(verified.fingerprint, url.origin) === true

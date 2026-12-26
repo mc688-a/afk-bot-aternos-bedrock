@@ -12,6 +12,9 @@ if (process.env.BOT_PACKET_LOG || process.env.CI) {
     return `len=${buf.length} type=0x${type} tx=${tx}`;
   }
 
+  let logged = 0;
+  const hexOf = (buf) => (logged++ < 12 && buf ? ` hex=${buf.toString('hex')}` : '');
+
   const origCreateSocket = dgram.createSocket;
   dgram.createSocket = function (...args) {
     const sock = origCreateSocket.apply(this, args);
@@ -28,11 +31,11 @@ if (process.env.BOT_PACKET_LOG || process.env.CI) {
       } else if (a.length >= 1) {
         port = a[0];
       }
-      console.log(`[PKT] ${new Date().toISOString()} OUT ${desc(msg)} to=${address}:${port}`);
+      console.log(`[PKT] ${new Date().toISOString()} OUT ${desc(msg)} to=${address}:${port}${hexOf(msg)}`);
       return origSend(msg, ...origRest);
     };
     sock.on('message', (msg, rinfo) => {
-      console.log(`[PKT] ${new Date().toISOString()} IN  ${desc(msg)} from=${rinfo && rinfo.address}:${rinfo && rinfo.port}`);
+      console.log(`[PKT] ${new Date().toISOString()} IN  ${desc(msg)} from=${rinfo && rinfo.address}:${rinfo && rinfo.port}${hexOf(msg)}`);
     });
     return sock;
   };
