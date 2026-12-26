@@ -13,14 +13,12 @@ const path = require('path');
 const https = require('https');
 const express = require('express');
 
-// Use bedrock-protocol internals directly so the native raknet dependency is
-// never loaded (pure JS jsp-raknet is used instead). This lets it run on
-// hosts without a C++ toolchain such as Render.
-const bpDir = path.dirname(require.resolve('bedrock-protocol'));
-const { Client } = require(path.join(bpDir, 'src', 'client'));
-const bedrockRak = require(path.join(bpDir, 'src', 'rak'));
-const Options = require(path.join(bpDir, 'src', 'options'));
-const advertisement = require(path.join(bpDir, 'src', 'server', 'advertisement'));
+// bedrock-protocol is vendored (vendor/bedrock-protocol) with NetherNet HTTP
+// signalling support, which Minecraft Bedrock 26.60+ servers (including
+// Aternos) require instead of RakNet. NetherNet runs over WebRTC with pure JS
+// (werift), so no native build toolchain is needed on Render.
+const { createClient, ping } = require('bedrock-protocol');
+const Options = require('bedrock-protocol/src/options');
 
 // ---------------------------------------------------------------------------
 // Settings + optional environment overrides (useful on Render)
@@ -35,6 +33,9 @@ function envBool (name) {
 if (process.env.SERVER_HOST) config.server.ip = process.env.SERVER_HOST;
 if (process.env.SERVER_PORT) config.server.port = Number(process.env.SERVER_PORT);
 if (process.env.SERVER_VERSION) config.server.version = process.env.SERVER_VERSION;
+if (process.env.SERVER_TRANSPORT) config.server.transport = process.env.SERVER_TRANSPORT;
+if (process.env.SERVER_SIGNALLING) config.server.signalling = process.env.SERVER_SIGNALLING;
+if (process.env.SERVER_SIGNALLING_URL) config.server.signallingUrl = process.env.SERVER_SIGNALLING_URL;
 if (process.env.BOT_USERNAME) config['bot-account'].username = process.env.BOT_USERNAME;
 if (process.env.BOT_OFFLINE !== undefined) config['bot-account'].offline = envBool('BOT_OFFLINE');
 if (process.env.BOT_AUTH_PASSWORD !== undefined) {
@@ -118,15 +119,32 @@ function latestSupportedVersion () {
   return best;
 }
 
+function nethernetOptions () {
+  const host = config.server.ip;
+  const port = Number(config.server.port) || 19132;
+  const signalling = config.server.signalling || 'http';
+  const isLocal = host === 'localhost' || host === '127.0.0.1' || /^\d{1,3}(\.\d{1,3}){3}$/.test(host);
+  const url = config.server.signallingUrl || `${isLocal ? 'http' : 'https'}://${host}:${port}`;
+  return { signalling, url };
+}
+
+function versionForProtocol (protocol) {
+  return Object.keys(Options.Versions).find(v => Options.Versions[v] === protocol) || null;
+}
+
 async function pingServer (host, port) {
-  const { RakClient } = bedrockRak('jsp-raknet');
-  const con = new RakClient({ host, port });
-  try {
-    const raw = await con.ping(5000);
-    return advertisement.fromServerName(raw);
-  } finally {
-    try { con.close(); } catch (_) {}
+  const nethernet = nethernetOptions();
+  const ad = await ping({
+    host,
+    port,
+    transport: config.server.transport || 'nethernet',
+    nethernet,
+    timeout: 10000
+  });
+  if (ad.motd && /server not found/i.test(ad.motd)) {
+    throw new Error('Aternos reports server not found / offline');
   }
+  return ad;
 }
 
 // ---------------------------------------------------------------------------
@@ -262,65 +280,6 @@ function onSpawn (c) {
   }
 }
 
-// Copy of bedrock-protocol's createClient connect() logic (jsp-raknet compatible).
-function connectClient (c) {
-  c.connect();
-
-  c.on('network_stack_latency', (packet) => {
-    if (packet.needs_response) {
-      c.queue('network_stack_latency', { timestamp: packet.timestamp, needs_response: false });
-    }
-  });
-
-  c.once('resource_packs_info', () => {
-    c.write('resource_pack_client_response', {
-      response_status: 'completed',
-      response_status_name: 'resourcepackstackfinished',
-      resourcepackids: []
-    });
-
-    c.once('resource_pack_stack', () => {
-      c.write('resource_pack_client_response', {
-        response_status: 'completed',
-        response_status_name: 'resourcepackstackfinished',
-        resourcepackids: []
-      });
-    });
-
-    c.queue('client_cache_status', { enabled: false });
-
-    if (c.versionLessThanOrEqualTo('1.20.80')) {
-      c.queue('tick_sync', { request_time: BigInt(Date.now()), response_time: 0n });
-    }
-
-    setTimeout(() => {
-      try {
-        if (client === c) c.queue('request_chunk_radius', { chunk_radius: 8 });
-      } catch (_) {}
-    }, 500);
-  });
-
-  if (c.versionLessThanOrEqualTo('1.20.80')) {
-    const keepAliveInterval = 10;
-    const keepAliveIntervalBig = BigInt(keepAliveInterval);
-    let keepalive;
-    c.tick = 0n;
-    c.once('spawn', () => {
-      keepalive = setInterval(() => {
-        try {
-          c.queue('tick_sync', { request_time: c.tick, response_time: 0n });
-        } catch (_) {}
-        c.tick += keepAliveIntervalBig;
-      }, 50 * keepAliveInterval);
-    });
-    c.once('close', () => clearInterval(keepalive));
-    c.on('tick_sync', packet => {
-      const rt = packet.response_time;
-      c.tick = typeof rt === 'bigint' ? rt : BigInt(rt || 0);
-    });
-  }
-}
-
 async function startBot () {
   clearBotTimers();
   if (client) {
@@ -343,48 +302,48 @@ async function startBot () {
   tickCounter = 0n;
 
   let serverVersion = null;
-  if (!configuredVersion || configuredVersion === 'auto') {
-    try {
-      const ad = await pingServer(host, port);
-      serverVersion = ad.version;
-      state.serverMotd = ad.motd;
-      state.serverVersion = ad.version;
-      state.playersOnline = ad.playersOnline;
-      state.playersMax = ad.playersMax;
-      log(`[Ping] ${ad.motd} | ${ad.playersOnline}/${ad.playersMax} players | server ${ad.version}`);
-    } catch (e) {
-      log(`[Ping] No response from ${host}:${port} (${e.message || e}). Server may be offline/sleeping.`);
-    }
+  let discoveredVersion = null;
+  try {
+    const ad = await pingServer(host, port);
+    serverVersion = ad.gameVersion || ad.version || null;
+    state.serverMotd = ad.motd;
+    state.serverVersion = serverVersion;
+    state.playersOnline = ad.playersOnline;
+    state.playersMax = ad.playersMax;
+    if (ad.protocol) discoveredVersion = versionForProtocol(Number(ad.protocol));
+    log(`[Ping] ${ad.motd} | ${ad.playersOnline}/${ad.playersMax} players | server ${serverVersion || '?'} (protocol ${ad.protocol || '?'})`);
+  } catch (e) {
+    log(`[Ping] No response from ${host}:${port} (${e.message || e}). Server may be offline/sleeping.`);
   }
 
-  let version = configuredVersion && configuredVersion !== 'auto' ? String(configuredVersion) : null;
-  if (!version) {
-    const adVersion = serverVersion && serverVersion.split('.').slice(0, 3).join('.');
-    if (adVersion && Options.Versions[adVersion]) {
-      version = adVersion;
-    } else {
-      version = latestSupportedVersion();
-      if (serverVersion) log(`[Version] ${serverVersion} not in known list; connecting as ${version}`);
-    }
+  let requestedVersion = configuredVersion && configuredVersion !== 'auto' ? String(configuredVersion) : null;
+  if (requestedVersion && !Options.Versions[requestedVersion]) {
+    log(`[Version] "${requestedVersion}" is not a known client version (e.g. ${Options.CURRENT_VERSION}); using auto.`);
+    requestedVersion = null;
   }
-  if (!Options.Versions[version]) {
-    throw new Error(`Unsupported server version "${version}". Supported: ${Object.keys(Options.Versions).slice(-10).join(', ')}`);
-  }
+  const version = requestedVersion ||
+    (discoveredVersion && Options.Versions[discoveredVersion] ? discoveredVersion : latestSupportedVersion());
   state.version = version;
-  log(`[Bot] Connecting to ${host}:${port} as ${username} (${offline ? 'offline' : 'xbox'} mode, version ${version})`);
+  if (serverVersion && serverVersion !== version) {
+    log(`[Version] Server reports ${serverVersion}; connecting with compatible protocol data ${version}`);
+  }
+
+  const nethernet = nethernetOptions();
+  const transport = config.server.transport || 'nethernet';
+  log(`[Bot] Connecting to ${host}:${port} as ${username} (${offline ? 'offline' : 'xbox'} mode, ${transport}, version ${version}, signalling ${nethernet.url})`);
 
   const opts = {
     host,
     port,
     username,
     offline,
-    version,
-    connectTimeout: 15000,
-    raknetBackend: 'jsp-raknet',
-    useRaknetWorkers: false,
-    delayedInit: true,
+    transport,
+    nethernet,
+    connectTimeout: 45000,
+    pingTimeout: 15000,
     conLog: (msg) => log(`[Net] ${msg}`)
   };
+  if (requestedVersion) opts.version = requestedVersion;
   if (!offline) {
     opts.profilesFolder = path.join(__dirname, 'auth-cache');
     opts.onMsaCode = (data) => {
@@ -392,12 +351,8 @@ async function startBot () {
     };
   }
 
-  const c = new Client(opts);
+  const c = createClient(opts);
   client = c;
-
-  c.on('connect_allowed', () => {
-    if (client === c) connectClient(c);
-  });
 
   c.on('start_game', (p) => {
     if (p && p.player_position) {
@@ -453,8 +408,8 @@ async function startBot () {
     scheduleReconnect();
   });
 
-  // Kick off ping/serializer/connection setup (delayedInit was true above).
-  c.init();
+  // createClient() performs NetherNet HTTP discovery, version mapping,
+  // init() and connect() internally.
 }
 
 function scheduleReconnect () {
@@ -601,19 +556,26 @@ function shutdown (signal) {
   log(`[Bot] Received ${signal}, shutting down...`);
   clearBotTimers();
   if (reconnectTimer) clearTimeout(reconnectTimer);
-  // Exit right away; closing jsp-raknet mid-handshake can throw an async error.
+  try { client?.close(); } catch (_) {}
+  // Exit right away; closing NetherNet/WebRTC mid-handshake can throw async errors.
   setTimeout(() => process.exit(0), 100);
 }
 
 process.on('SIGINT', () => shutdown('SIGINT'));
 process.on('SIGTERM', () => shutdown('SIGTERM'));
 
-// Keep the bot alive if jsp-raknet throws a stray UDP/socket error.
+// Keep the bot alive if bedrock-protocol/NetherNet throws a stray error
+// (e.g. "Connect timed out" after listeners were already removed on close).
 process.on('uncaughtException', (err) => {
   const msg = err && err.message ? err.message : String(err);
   state.lastError = msg;
   log(`[Fatal] Uncaught: ${msg}`);
   if (shuttingDown) process.exit(0);
+  if (!reconnectTimer) {
+    state.connected = false;
+    state.connectedAt = null;
+    scheduleReconnect();
+  }
 });
 
 validateConfig();

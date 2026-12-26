@@ -1,0 +1,7 @@
+{
+  "name": "prismarine-xbox-services",
+  "version": "0.0.0-offline",
+  "description": "Offline stub (Xbox world sessions are not used by the AFK bot).",
+  "main": "index.js",
+  "license": "MIT"
+}

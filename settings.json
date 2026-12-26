@@ -7,6 +7,9 @@
   "server": {
     "ip": "mylife8899.aternos.me",
     "port": 19132,
+    "transport": "nethernet",
+    "signalling": "http",
+    "signallingUrl": "https://mylife8899.aternos.me:19132",
     "version": "auto"
   },
   "utils": {

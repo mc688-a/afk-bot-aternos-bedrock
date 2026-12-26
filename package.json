@@ -1,17 +1,19 @@
 {
   "name": "aternos-bedrock-afk-bot",
-  "version": "1.0.0",
-  "description": "24/7 AFK bot for Aternos Minecraft Bedrock servers (Render-ready).",
+  "version": "2.0.0",
+  "description": "24/7 AFK bot for Aternos Minecraft Bedrock servers over NetherNet (Render-ready).",
   "main": "index.js",
   "scripts": {
     "start": "node index.js",
     "test": "node --check index.js"
   },
   "engines": {
-    "node": ">=18"
+    "node": ">=22"
   },
   "dependencies": {
-    "bedrock-protocol": "3.59.0",
+    "bedrock-protocol": "file:vendor/bedrock-protocol",
+    "nethernet": "file:vendor/nethernet",
+    "prismarine-xbox-services": "file:vendor/prismarine-xbox-services",
     "express": "^4.18.1"
   },
   "license": "MIT"
