@@ -457,6 +457,38 @@ function escapeHtml (str) {
 
 app.get('/health', (req, res) => res.json({ ok: true, status: state.status, connected: state.connected }));
 
+app.get('/diag/udp', async (req, res) => {
+  const dgram = require('dgram');
+  const dns = require('dns');
+  const targets = [
+    { name: 'dns-1.1.1.1', host: '1.1.1.1', port: 53, payload: Buffer.from('00001000000100000000000000000000', 'hex') },
+    { name: 'stun.l.google.com:19302', host: 'stun.l.google.com', port: 19302, payload: Buffer.from('00010000000000000000000000000000', 'hex') }
+  ];
+  const results = [];
+  for (const t of targets) {
+    const started = Date.now();
+    const ip = /^\d+\.\d+\.\d+\.\d+$/.test(t.host) ? t.host : await new Promise(resolve => dns.lookup(t.host, { family: 4 }, (err, addr) => resolve(err ? null : addr)));
+    const result = await new Promise(resolve => {
+      if (!ip) return resolve({ name: t.name, error: 'dns lookup failed' });
+      const sock = dgram.createSocket('udp4');
+      let done = false;
+      const finish = (r) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        try { sock.close(); } catch {}
+        resolve({ name: t.name, ip, port: t.port, ms: Date.now() - started, ...r });
+      };
+      const timer = setTimeout(() => finish({ error: 'timeout' }), 5000);
+      sock.on('error', e => finish({ error: e.message }));
+      sock.on('message', (msg) => finish({ ok: true, replyBytes: msg.length, replyHex: msg.subarray(0, 32).toString('hex') }));
+      sock.send(t.payload, t.port, ip, err => { if (err) finish({ error: err.message }); });
+    });
+    results.push(result);
+  }
+  res.json({ results });
+});
+
 app.get('/status', (req, res) => {
   res.json({
     status: state.status,
