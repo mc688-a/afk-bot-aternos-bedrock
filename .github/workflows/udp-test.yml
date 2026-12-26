@@ -1,0 +1,45 @@
+name: UDP connectivity test
+
+on:
+  workflow_dispatch:
+    inputs:
+      username:
+        description: Bot username
+        required: false
+        default: AFKAction1
+      seconds:
+        description: How long to run the bot
+        required: false
+        default: "90"
+
+permissions:
+  contents: read
+
+jobs:
+  bot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+      - name: Run bot
+        env:
+          BOT_USERNAME: ${{ inputs.username }}
+          PORT: "5000"
+        run: |
+          set +e
+          node index.js > bot.out 2>&1 &
+          PID=$!
+          SECS="${{ inputs.seconds }}"
+          sleep "$SECS"
+          curl -sS --max-time 5 http://127.0.0.1:5000/status > status.json
+          kill "$PID" 2>/dev/null
+          echo "=== STATUS ==="
+          cat status.json || true
+          echo
+          echo "=== LOG ==="
+          cat bot.out || true
